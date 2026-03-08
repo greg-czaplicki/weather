@@ -15,6 +15,12 @@ pub struct PolymarketClient {
     weather_tag: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketResolution {
+    pub market_slug: String,
+    pub settled_side: String,
+}
+
 impl PolymarketClient {
     pub fn new(gamma_base_url: impl Into<String>, weather_tag: impl Into<String>) -> Self {
         Self {
@@ -79,6 +85,33 @@ impl PolymarketClient {
             .json::<Vec<GammaMarket>>()
             .await
             .context("decoding gamma market response")
+    }
+
+    pub async fn fetch_market_resolution(&self, slug: &str) -> Result<Option<MarketResolution>> {
+        let url = format!("{}/markets", self.gamma_base_url.trim_end_matches('/'));
+        let markets = self
+            .client
+            .get(url)
+            .query(&[("slug", slug), ("limit", "25")])
+            .send()
+            .await
+            .context("requesting gamma market by slug")?
+            .error_for_status()
+            .context("gamma market by slug returned error status")?
+            .json::<Vec<GammaMarket>>()
+            .await
+            .context("decoding gamma market by slug response")?;
+
+        Ok(markets.into_iter().find_map(|market| {
+            if market.slug != slug {
+                return None;
+            }
+            let settled_side = market.infer_settled_side()?;
+            Some(MarketResolution {
+                market_slug: market.slug,
+                settled_side,
+            })
+        }))
     }
 }
 
@@ -177,6 +210,34 @@ impl GammaMarket {
             reason: reason.to_string(),
         }
     }
+
+    fn infer_settled_side(&self) -> Option<String> {
+        if !self.closed {
+            return None;
+        }
+        let prices = parse_outcome_prices(self.outcome_prices.as_ref()?);
+        let outcomes = self
+            .outcomes
+            .as_ref()
+            .map(parse_string_array)
+            .unwrap_or_default();
+        if prices.is_empty() || outcomes.is_empty() {
+            return None;
+        }
+        for (idx, outcome) in outcomes.iter().enumerate() {
+            let price = prices
+                .get(idx)
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or_default();
+            if price >= 0.999 {
+                let normalized = outcome.to_ascii_lowercase();
+                if normalized == "yes" || normalized == "no" {
+                    return Some(normalized);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn infer_market_probability(market: &GammaMarket) -> Option<f64> {
@@ -208,9 +269,22 @@ fn parse_string_array(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => items
             .iter()
-            .filter_map(|item| item.as_str().map(ToString::to_string))
+            .filter_map(|item| {
+                item.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| item.as_f64().map(|number| number.to_string()))
+            })
             .collect(),
-        Value::String(raw) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_default(),
+        Value::String(raw) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
+            serde_json::from_str::<Vec<f64>>(raw)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|number| number.to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }),
         _ => Vec::new(),
     }
 }
@@ -640,5 +714,80 @@ mod tests {
                 month: "march".to_string()
             }
         );
+    }
+
+    #[test]
+    fn infers_settled_yes_side_when_closed_with_yes_price_one() {
+        let market = GammaMarket {
+            slug: "m1".to_string(),
+            question: "q".to_string(),
+            description: "d".to_string(),
+            rules: "r".to_string(),
+            active: false,
+            closed: true,
+            archived: false,
+            accepting_orders: false,
+            tags: vec![],
+            outcome_prices: Some(Value::Array(vec![
+                Value::String("1.0".to_string()),
+                Value::String("0.0".to_string()),
+            ])),
+            outcomes: Some(Value::Array(vec![
+                Value::String("Yes".to_string()),
+                Value::String("No".to_string()),
+            ])),
+            clob_token_ids: None,
+        };
+
+        assert_eq!(market.infer_settled_side().as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn does_not_infer_settlement_when_market_open() {
+        let market = GammaMarket {
+            slug: "m2".to_string(),
+            question: "q".to_string(),
+            description: "d".to_string(),
+            rules: "r".to_string(),
+            active: true,
+            closed: false,
+            archived: false,
+            accepting_orders: true,
+            tags: vec![],
+            outcome_prices: Some(Value::Array(vec![
+                Value::String("1.0".to_string()),
+                Value::String("0.0".to_string()),
+            ])),
+            outcomes: Some(Value::Array(vec![
+                Value::String("Yes".to_string()),
+                Value::String("No".to_string()),
+            ])),
+            clob_token_ids: None,
+        };
+
+        assert_eq!(market.infer_settled_side(), None);
+    }
+
+    #[test]
+    fn infers_settlement_from_numeric_outcome_prices() {
+        let market = GammaMarket {
+            slug: "m3".to_string(),
+            question: "q".to_string(),
+            description: "d".to_string(),
+            rules: "r".to_string(),
+            active: false,
+            closed: true,
+            archived: false,
+            accepting_orders: false,
+            tags: vec![],
+            outcome_prices: Some(Value::Array(vec![Value::from(0.0), Value::from(1.0)])),
+            outcomes: Some(Value::Array(vec![
+                Value::String("Yes".to_string()),
+                Value::String("No".to_string()),
+            ])),
+            clob_token_ids: None,
+        };
+
+        assert_eq!(market.infer_settled_side().as_deref(), Some("no"));
     }
 }

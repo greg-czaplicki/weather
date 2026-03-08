@@ -42,7 +42,7 @@ pub fn build_paper_simulation(
             "no"
         };
         let net_edge_bps = preview.edge_bps - config.fee_bps - config.slippage_bps;
-        let expected_pnl_usd = config.stake_usd * (net_edge_bps as f64 / 10_000.0);
+        let expected_edge_capture_usd = config.stake_usd * (net_edge_bps as f64 / 10_000.0);
 
         trades.push(PaperTradeEvent {
             observed_at: preview.observed_at,
@@ -53,14 +53,14 @@ pub fn build_paper_simulation(
             fair_probability: preview.fair_probability,
             market_probability: preview.market_probability,
             net_edge_bps,
-            expected_pnl_usd,
+            expected_edge_capture_usd,
         });
         exposure += config.stake_usd;
     }
 
-    let total_expected_pnl_usd = trades
+    let total_expected_edge_capture_usd = trades
         .iter()
-        .map(|trade| trade.expected_pnl_usd)
+        .map(|trade| trade.expected_edge_capture_usd)
         .sum::<f64>();
     let average_net_edge_bps = if trades.is_empty() {
         0.0
@@ -76,24 +76,30 @@ pub fn build_paper_simulation(
     for trade in &trades {
         let entry = by_city_map.entry(trade.city.clone()).or_insert((0, 0.0));
         entry.0 += 1;
-        entry.1 += trade.expected_pnl_usd;
+        entry.1 += trade.expected_edge_capture_usd;
     }
     let mut by_city = by_city_map
         .into_iter()
-        .map(|(city, (count, expected_pnl_usd))| CityPaperSummary {
-            city,
-            trades: count,
-            expected_pnl_usd,
-        })
+        .map(
+            |(city, (count, expected_edge_capture_usd))| CityPaperSummary {
+                city,
+                trades: count,
+                expected_edge_capture_usd,
+            },
+        )
         .collect::<Vec<_>>();
-    by_city.sort_by(|a, b| b.expected_pnl_usd.total_cmp(&a.expected_pnl_usd));
+    by_city.sort_by(|a, b| {
+        b.expected_edge_capture_usd
+            .total_cmp(&a.expected_edge_capture_usd)
+    });
 
     let summary = PaperSimulationSummary {
         generated_at: Utc::now(),
         trades: trades.len(),
         total_stake_usd: exposure,
-        total_expected_pnl_usd,
+        total_expected_edge_capture_usd,
         average_net_edge_bps,
+        settlement_evaluated: false,
         max_total_exposure_usd: config.max_total_exposure_usd,
         exposure_capped,
         by_city,
@@ -151,7 +157,8 @@ mod tests {
 
         let (trades, summary) = build_paper_simulation(&previews, &cfg);
         assert_eq!(trades.len(), 2);
-        assert!(summary.total_expected_pnl_usd > 0.0);
+        assert!(summary.total_expected_edge_capture_usd > 0.0);
         assert_eq!(trades[0].market_slug, "a");
+        assert!(!summary.settlement_evaluated);
     }
 }

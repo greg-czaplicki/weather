@@ -307,14 +307,16 @@ pub struct PaperTradeEvent {
     pub fair_probability: f64,
     pub market_probability: f64,
     pub net_edge_bps: i64,
-    pub expected_pnl_usd: f64,
+    #[serde(alias = "expected_pnl_usd")]
+    pub expected_edge_capture_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CityPaperSummary {
     pub city: String,
     pub trades: usize,
-    pub expected_pnl_usd: f64,
+    #[serde(alias = "expected_pnl_usd")]
+    pub expected_edge_capture_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -322,8 +324,11 @@ pub struct PaperSimulationSummary {
     pub generated_at: DateTime<Utc>,
     pub trades: usize,
     pub total_stake_usd: f64,
-    pub total_expected_pnl_usd: f64,
+    #[serde(alias = "total_expected_pnl_usd")]
+    pub total_expected_edge_capture_usd: f64,
     pub average_net_edge_bps: f64,
+    #[serde(default)]
+    pub settlement_evaluated: bool,
     pub max_total_exposure_usd: f64,
     pub exposure_capped: bool,
     pub by_city: Vec<CityPaperSummary>,
@@ -383,4 +388,35 @@ pub struct LiveExecutionSummary {
     pub duplicate_blocked: usize,
     pub enabled: bool,
     pub emergency_stop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RealizedPnlRecord {
+    pub evaluated_at: DateTime<Utc>,
+    pub market_slug: String,
+    pub side: String,
+    pub status: String,
+    pub entry_price: Decimal,
+    pub notional_usd: Decimal,
+    pub shares: Option<Decimal>,
+    pub settled: bool,
+    pub settled_side: Option<String>,
+    pub payout_usd: Option<Decimal>,
+    pub realized_pnl_usd: Option<Decimal>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RealizedPnlSummary {
+    pub generated_at: DateTime<Utc>,
+    pub total_records: usize,
+    pub eligible_records: usize,
+    pub settled_records: usize,
+    pub unsettled_records: usize,
+    pub skipped_records: usize,
+    pub total_notional_usd: Decimal,
+    pub settled_notional_usd: Decimal,
+    pub total_payout_usd: Decimal,
+    pub realized_pnl_usd: Decimal,
+    pub realized_roi_bps: i64,
 }

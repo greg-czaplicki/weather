@@ -8,6 +8,7 @@ use polymarket_client_sdk::clob::{Client as ClobClient, Config as ClobConfig};
 use polymarket_client_sdk::types::{Decimal as ClobDecimal, U256 as ClobU256};
 use polymarket_client_sdk::{POLYGON, PRIVATE_KEY_VAR};
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -19,12 +20,13 @@ use tracing_subscriber::EnvFilter;
 use weatherbot_domain::{
     CityProfile, ContractSpec, FairValuePreview, ForecastProbe, LiveExecutionRecord,
     LiveExecutionSummary, LiveIntent, MarketRejection, MarketSnapshot, PaperSimulationSummary,
-    PaperTradeEvent, RunConfig, WeatherSeriesPoint, WeatherSnapshot,
+    PaperTradeEvent, RealizedPnlRecord, RealizedPnlSummary, RunConfig, WeatherSeriesPoint,
+    WeatherSnapshot,
 };
 use weatherbot_execution::{
     idempotency_key, intent_allowed, prepare_live_intents, resolution_window_rejection,
 };
-use weatherbot_polymarket::PolymarketClient;
+use weatherbot_polymarket::{MarketResolution, PolymarketClient};
 use weatherbot_reporting::{build_paper_simulation, PaperSimConfig};
 use weatherbot_storage::JsonlStore;
 use weatherbot_strategy::preview_fair_value;
@@ -81,6 +83,10 @@ enum Command {
         config: PathBuf,
         input: PathBuf,
     },
+    RealizedPnl {
+        config: PathBuf,
+        input: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +118,7 @@ async fn main() -> Result<()> {
         Command::ReplayPaper { config, input } => run_replay_paper(config, input).await?,
         Command::PrepareLive { config } => run_prepare_live(config).await?,
         Command::ExecuteLive { config, input } => run_execute_live(config, input).await?,
+        Command::RealizedPnl { config, input } => run_realized_pnl(config, input).await?,
     }
     Ok(())
 }
@@ -235,6 +242,232 @@ async fn run_execute_live(config_path: PathBuf, input: PathBuf) -> Result<()> {
     let cfg = load_config(&config_path)?;
     cfg.validate()?;
     run_execute_live_with_cfg(&cfg, input).await
+}
+
+async fn run_realized_pnl(config_path: PathBuf, input: PathBuf) -> Result<()> {
+    let cfg = load_config(&config_path)?;
+    cfg.validate()?;
+
+    let run_dir = resolve_execution_run_dir(&cfg, &input)?;
+    let store = JsonlStore::new(&run_dir)?;
+    info!(run_dir = %run_dir.display(), "run_dir_prepared");
+
+    let records = read_execution_records_from_jsonl(&input)?;
+    let polymarket = PolymarketClient::new(
+        cfg.polymarket.gamma_api_url.clone(),
+        cfg.polymarket.weather_tag.clone(),
+    );
+    let mut resolution_cache: HashMap<String, Option<MarketResolution>> = HashMap::new();
+    let mut resolution_fetch_failed: HashSet<String> = HashSet::new();
+    let mut realized_records = Vec::new();
+    let mut total_notional_usd = Decimal::ZERO;
+    let mut settled_notional_usd = Decimal::ZERO;
+    let mut total_payout_usd = Decimal::ZERO;
+    let mut realized_pnl_usd = Decimal::ZERO;
+    let mut eligible_records = 0usize;
+    let mut settled_records = 0usize;
+    let mut unsettled_records = 0usize;
+    let mut skipped_records = 0usize;
+
+    for record in records {
+        let evaluated_at = Utc::now();
+        if !is_submitted_execution_record(&record.status) {
+            skipped_records += 1;
+            realized_records.push(RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: None,
+                settled: false,
+                settled_side: None,
+                payout_usd: None,
+                realized_pnl_usd: None,
+                reason: Some("not_submitted_status".to_string()),
+            });
+            continue;
+        }
+        if record.price <= Decimal::ZERO {
+            skipped_records += 1;
+            realized_records.push(RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: None,
+                settled: false,
+                settled_side: None,
+                payout_usd: None,
+                realized_pnl_usd: None,
+                reason: Some("invalid_entry_price".to_string()),
+            });
+            continue;
+        }
+        if record.price >= Decimal::ONE {
+            skipped_records += 1;
+            realized_records.push(RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: None,
+                settled: false,
+                settled_side: None,
+                payout_usd: None,
+                realized_pnl_usd: None,
+                reason: Some("entry_price_out_of_range".to_string()),
+            });
+            continue;
+        }
+        if record.notional_usd <= Decimal::ZERO {
+            skipped_records += 1;
+            realized_records.push(RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: None,
+                settled: false,
+                settled_side: None,
+                payout_usd: None,
+                realized_pnl_usd: None,
+                reason: Some("invalid_notional".to_string()),
+            });
+            continue;
+        }
+
+        eligible_records += 1;
+        total_notional_usd += record.notional_usd;
+
+        if !resolution_cache.contains_key(&record.market_slug) {
+            let resolution = match polymarket
+                .fetch_market_resolution(&record.market_slug)
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    warn!(
+                        market = %record.market_slug,
+                        err = %err,
+                        "realized_pnl_resolution_fetch_failed"
+                    );
+                    resolution_fetch_failed.insert(record.market_slug.clone());
+                    None
+                }
+            };
+            resolution_cache.insert(record.market_slug.clone(), resolution);
+        }
+        let resolution = resolution_cache.get(&record.market_slug).cloned().flatten();
+
+        let outcome = if let Some(settlement) = resolution {
+            settled_records += 1;
+            settled_notional_usd += record.notional_usd;
+            let (shares, payout, realized_pnl) = settled_trade_outcome(
+                &record.side,
+                &settlement.settled_side,
+                record.notional_usd,
+                record.price,
+            );
+            total_payout_usd += payout;
+            realized_pnl_usd += realized_pnl;
+            RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: Some(shares),
+                settled: true,
+                settled_side: Some(settlement.settled_side),
+                payout_usd: Some(payout),
+                realized_pnl_usd: Some(realized_pnl),
+                reason: None,
+            }
+        } else {
+            unsettled_records += 1;
+            let shares = record.notional_usd / record.price;
+            let reason = if resolution_fetch_failed.contains(&record.market_slug) {
+                "resolution_fetch_failed"
+            } else {
+                "market_not_settled"
+            };
+            RealizedPnlRecord {
+                evaluated_at,
+                market_slug: record.market_slug,
+                side: record.side,
+                status: record.status,
+                entry_price: record.price,
+                notional_usd: record.notional_usd,
+                shares: Some(shares),
+                settled: false,
+                settled_side: None,
+                payout_usd: None,
+                realized_pnl_usd: None,
+                reason: Some(reason.to_string()),
+            }
+        };
+
+        realized_records.push(outcome);
+    }
+
+    for record in &realized_records {
+        store.append(
+            "phase5_realized_pnl_records.jsonl",
+            "realized_pnl_record",
+            record,
+        )?;
+    }
+
+    let realized_roi_bps = if settled_notional_usd > Decimal::ZERO {
+        ((realized_pnl_usd / settled_notional_usd) * Decimal::from(10_000i64))
+            .round()
+            .to_i64()
+            .unwrap_or_default()
+    } else {
+        0
+    };
+
+    let summary = RealizedPnlSummary {
+        generated_at: Utc::now(),
+        total_records: realized_records.len(),
+        eligible_records,
+        settled_records,
+        unsettled_records,
+        skipped_records,
+        total_notional_usd,
+        settled_notional_usd,
+        total_payout_usd,
+        realized_pnl_usd,
+        realized_roi_bps,
+    };
+    store.append(
+        "phase5_realized_pnl_summary.jsonl",
+        "realized_pnl_summary",
+        &summary,
+    )?;
+
+    info!(path = %input.display(), "realized_pnl_input_loaded");
+    info!(
+        total_records = summary.total_records,
+        eligible_records = summary.eligible_records,
+        settled_records = summary.settled_records,
+        unsettled_records = summary.unsettled_records,
+        skipped_records = summary.skipped_records,
+        settled_notional_usd = %summary.settled_notional_usd,
+        realized_pnl_usd = %summary.realized_pnl_usd,
+        realized_roi_bps = summary.realized_roi_bps,
+        "realized_pnl_summary"
+    );
+    Ok(())
 }
 
 async fn run_execute_live_with_cfg(cfg: &RunConfig, input: PathBuf) -> Result<()> {
@@ -713,6 +946,51 @@ fn read_live_intents_from_jsonl(path: &Path) -> Result<Vec<LiveIntent>> {
     Ok(intents)
 }
 
+fn read_execution_records_from_jsonl(path: &Path) -> Result<Vec<LiveExecutionRecord>> {
+    if !path.exists() {
+        return Err(anyhow::anyhow!(
+            "execution record file not found: {}",
+            path.display()
+        ));
+    }
+    let body = fs::read_to_string(path)
+        .with_context(|| format!("reading execution records file {}", path.display()))?;
+    let mut records = Vec::new();
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let envelope = serde_json::from_str::<JsonlEnvelope<LiveExecutionRecord>>(line);
+        match envelope {
+            Ok(event) => records.push(event.payload),
+            Err(err) => {
+                warn!(path = %path.display(), err = %err, "execution_record_line_parse_failed")
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn is_submitted_execution_record(status: &str) -> bool {
+    status == "submitted" || status == "dry_run_submitted"
+}
+
+fn settled_trade_outcome(
+    side: &str,
+    settled_side: &str,
+    notional_usd: Decimal,
+    entry_price: Decimal,
+) -> (Decimal, Decimal, Decimal) {
+    let shares = notional_usd / entry_price;
+    let payout = if side.eq_ignore_ascii_case(settled_side) {
+        shares
+    } else {
+        Decimal::ZERO
+    };
+    let realized_pnl = payout - notional_usd;
+    (shares, payout, realized_pnl)
+}
+
 fn execute_paper_simulation(
     cfg: &RunConfig,
     previews: &[FairValuePreview],
@@ -754,10 +1032,11 @@ fn log_paper_summary(summary: &PaperSimulationSummary) {
     info!(
         trades = summary.trades,
         total_stake_usd = summary.total_stake_usd,
-        total_expected_pnl_usd = summary.total_expected_pnl_usd,
+        total_expected_edge_capture_usd = summary.total_expected_edge_capture_usd,
         average_net_edge_bps = summary.average_net_edge_bps,
+        settlement_evaluated = summary.settlement_evaluated,
         exposure_capped = summary.exposure_capped,
-        "paper_summary"
+        "paper_expected_value_summary"
     );
 }
 
@@ -933,7 +1212,11 @@ fn print_roadmap() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_path_within_run_root, should_persist_idempotency};
+    use super::{
+        is_path_within_run_root, is_submitted_execution_record, settled_trade_outcome,
+        should_persist_idempotency,
+    };
+    use rust_decimal::Decimal;
     use std::path::Path;
 
     #[test]
@@ -971,5 +1254,30 @@ mod tests {
 
         assert!(is_path_within_run_root(run_root, inside).expect("inside path check"));
         assert!(!is_path_within_run_root(run_root, escaped).expect("escaped path check"));
+    }
+
+    #[test]
+    fn recognizes_submitted_execution_statuses() {
+        assert!(is_submitted_execution_record("submitted"));
+        assert!(is_submitted_execution_record("dry_run_submitted"));
+        assert!(!is_submitted_execution_record("blocked"));
+    }
+
+    #[test]
+    fn computes_settled_outcome_for_winning_position() {
+        let (shares, payout, pnl) =
+            settled_trade_outcome("yes", "yes", Decimal::new(1, 0), Decimal::new(25, 2));
+        assert_eq!(shares, Decimal::new(4, 0));
+        assert_eq!(payout, Decimal::new(4, 0));
+        assert_eq!(pnl, Decimal::new(3, 0));
+    }
+
+    #[test]
+    fn computes_settled_outcome_for_losing_position() {
+        let (shares, payout, pnl) =
+            settled_trade_outcome("no", "yes", Decimal::new(1, 0), Decimal::new(50, 2));
+        assert_eq!(shares, Decimal::new(2, 0));
+        assert_eq!(payout, Decimal::ZERO);
+        assert_eq!(pnl, Decimal::new(-1, 0));
     }
 }
