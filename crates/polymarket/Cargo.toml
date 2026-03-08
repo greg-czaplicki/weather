@@ -1,0 +1,14 @@
+[package]
+name = "weatherbot-polymarket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+weatherbot-domain = { path = "../domain" }

@@ -1,0 +1,10 @@
+[package]
+name = "weatherbot-reporting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+weatherbot-domain = { path = "../domain" }
